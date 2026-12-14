@@ -21,9 +21,12 @@ OSC.
 instead of a hard mask, and it uses information from previous frames, so edges
 stay steadier than per-frame segmentation.
 
-> **Status: v0.1.** The matting, OSC protocol and camera matching are covered by
-> tests, but the Windows-specific parts (Spout, DirectShow capture, virtual
-> webcam) still need testing on real hardware. Please open an issue with what you find.
+> **Status: v0.1.** Tested on Windows with an RTX 3090 Ti and an Elgato Facecam
+> at 1080p60: camera capture, RVM on CUDA, Spout into TouchDesigner, the
+> TouchDesigner component, and the virtual webcam all work. One known limitation:
+> alpha over the virtual webcam doesn't reach TouchDesigner (see
+> [Virtual webcam](#virtual-webcam)). Please open an issue with what you find on
+> other hardware.
 
 ## Requirements
 
@@ -139,7 +142,7 @@ Turn it on with **Outputs › Virtual Webcam** or `--vcam`. Choose the image wit
 |---|---|---|
 | **Raw** | The untouched camera image. Since the bridge owns the camera, this is how other apps can still use it | OBS Virtual Camera or Unity Capture |
 | **Matted** | The person composited over **Colour** | OBS Virtual Camera or Unity Capture |
-| **Alpha** | The person with a real alpha channel | Unity Capture only |
+| **Alpha** | The person with a real alpha channel, *if* the receiving app selects the 32-bit format (see limitations below) | Unity Capture only |
 
 **Alpha mode** works the way some commercial virtual cameras deliver
 transparency: the [Unity Capture](https://github.com/schellingb/UnityCapture)
@@ -156,11 +159,22 @@ and falls back to OBS's camera otherwise. Unity Capture is also the faster
 choice: it accepts RGBA, so every mode is sent as an image the GPU has already
 built. Set `virtualcam.backend` to `"obs"` in the config file to force OBS.
 
-**Getting the alpha in the receiving app:** Unity Capture offers every
-resolution twice, first as 24-bit RGB (no alpha) and then as 32-bit ARGB. Apps
-that simply take the first matching mode get the 24-bit one, so you have to pick
-the 32-bit/ARGB mode explicitly (in OBS: *Video Format: ARGB*). The virtual
-webcam always sends straight (non-premultiplied) alpha.
+The virtual webcam always sends straight (non-premultiplied) alpha.
+
+### Known limitations of the stock Unity Capture driver
+
+- **Alpha doesn't reach TouchDesigner.** Unity Capture offers every resolution
+  twice: first as 24-bit RGB (no alpha), then as 32-bit ARGB. The Video Device
+  In TOP's *Signal Format* menu lists each resolution only once and picks the
+  24-bit version, with no way to select the ARGB one. The bridge does send
+  alpha to the driver; it's lost when TouchDesigner chooses the format. Apps
+  that let you choose the format explicitly (OBS: *Video Format: ARGB*) can
+  receive it. **Use Spout for alpha in TouchDesigner.**
+- **Advertised as 30 fps.** The driver lists every mode at 30 Hz, so apps that
+  take the listed rate (TouchDesigner included) receive 30 fps even though the
+  bridge sends 60.
+
+Both are driver behaviours, not bridge settings. See [Roadmap](#roadmap).
 
 Spout is still the better route into TouchDesigner: it hands over a GPU texture
 directly, while a virtual webcam goes through shared memory and DirectShow.
@@ -244,6 +258,23 @@ Unknown keys are ignored, so it's safe to edit by hand. Run
   cameras store those settings in the camera itself.
 - **Edges flicker or stick to the wrong object:** press **Reset Temporal State**,
   try ResNet50, and adjust the downsample ratio.
+
+## Roadmap
+
+Possible future work. Nothing here is scheduled.
+
+- **Forked virtual camera driver.** A lightly modified build of Unity Capture
+  (its filter is MIT-licensed) that lists the 32-bit ARGB modes first and
+  advertises 60 fps, installed under its own name (for example "RVM Bridge
+  Camera"). This would let TouchDesigner and other apps that take the first
+  matching mode receive alpha at full frame rate over an ordinary webcam
+  input. The driver has to be compiled with Visual Studio, so the plan is a
+  GitHub Actions workflow that builds the DLLs from source, so users don't have
+  to trust a prebuilt binary.
+- **NDI output** for running the bridge on a separate machine from the show
+  computer. The output code is a swappable module, so this can be added
+  alongside Spout.
+- **macOS support** via Syphon and CoreML.
 
 ## Development
 
