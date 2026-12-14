@@ -26,7 +26,7 @@ from .capture import LIVE, CaptureInfo, CaptureThread
 from .config import BridgeConfig, default_model_dir
 from .matting import RVMEngine
 from .models import ensure_model
-from .outputs import SpoutOutput, VirtualCamOutput, make_bgra
+from .outputs import SpoutOutput, VirtualCamOutput, make_rgba
 
 log = logging.getLogger(__name__)
 
@@ -405,15 +405,15 @@ class Bridge:
         """Main thread: matting only, then hand the frame to the output thread."""
         s = self.cfg.spout
         spout_on = self.spout is not None
-        # The wrapped model can assemble Spout's BGRA image on the GPU unless
+        # The wrapped model can assemble Spout's RGBA image on the GPU unless
         # premultiplied alpha was asked for (rare; done on the CPU instead).
-        want_bgra = s.rgb_source if (spout_on and not s.premultiply) else ""
+        want_rgba = s.rgb_source if (spout_on and not s.premultiply) else ""
         want_fgr = spout_on and s.premultiply and s.rgb_source == "foreground"
         t0 = time.perf_counter()
-        alpha = fgr = bgra = None
+        alpha = fgr = rgba = None
         if self.cfg.matting_enabled and self.engine is not None:
             try:
-                alpha, fgr, bgra = self.engine.process(frame, want_fgr=want_fgr, want_bgra=want_bgra)
+                alpha, fgr, rgba = self.engine.process(frame, want_fgr=want_fgr, want_rgba=want_rgba)
             except Exception as exc:
                 log.exception("Inference failed")
                 self.send("/rvm/error", f"inference: {exc}")
@@ -421,17 +421,17 @@ class Bridge:
         if alpha is None:
             alpha = np.full(frame.shape[:2], 255, np.uint8)
         self._stage("infer", time.perf_counter() - t0)
-        self.outputs.submit((frame, alpha, fgr, bgra, t_frame))
+        self.outputs.submit((frame, alpha, fgr, rgba, t_frame))
 
     def _output(self, job) -> None:
         """Output thread: Spout, virtual webcam, preview."""
-        frame, alpha, fgr, bgra, t_frame = job
+        frame, alpha, fgr, rgba, t_frame = job
         t1 = time.perf_counter()
         if self.spout is not None:
-            if bgra is None:
+            if rgba is None:
                 rgb = fgr if fgr is not None else frame
-                bgra = make_bgra(rgb, alpha, self.cfg.spout.premultiply)
-            self.spout.send(bgra)
+                rgba = make_rgba(rgb, alpha, self.cfg.spout.premultiply)
+            self.spout.send(rgba)
             t2 = time.perf_counter()
             self._stage("spout", t2 - t1)
             t1 = t2

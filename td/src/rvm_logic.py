@@ -42,7 +42,7 @@ def start(comp):
     if proc is not None and proc.poll() is None:
         set_status(comp, 'running', 'bridge already running (pid {})'.format(proc.pid))
         return
-    exe = comp.par.Pythonexe.eval() or 'python'
+    exe = comp.par.Pythonexe.eval() or 'py'
     workdir = comp.par.Workingdir.eval() or None
     cmd = [exe, '-m', 'rvm_bridge',
            '--osc-port', str(int(comp.par.Oscport.eval())),

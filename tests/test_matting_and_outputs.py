@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from rvm_bridge.config import BridgeConfig
-from rvm_bridge.outputs import VirtualCamOutput, make_bgra
+from rvm_bridge.outputs import VirtualCamOutput, make_rgba
 
 MODEL_DIR = Path(os.environ.get("RVM_TEST_MODEL_DIR", Path(__file__).parent.parent / ".test_models"))
 
@@ -44,15 +44,15 @@ def test_wrapped_model_matches_original(model_path):
     for _ in range(3):  # recurrent state must evolve identically
         fgr, pha, *rec = sess.run(None, {"src": src, "r1i": rec[0], "r2i": rec[1], "r3i": rec[2],
                                          "r4i": rec[3], "downsample_ratio": np.array([0.25], np.float32)})
-        alpha, fg, bgra = engine.process(img, want_fgr=True, want_bgra="camera")
+        alpha, fg, rgba = engine.process(img, want_fgr=True, want_rgba="camera")
     ref_a = np.clip(pha[0, 0] * 255 + 0.5, 0, 255).astype(np.uint8)
     ref_f = np.clip(fgr[0].transpose(1, 2, 0)[:, :, ::-1] * 255 + 0.5, 0, 255).astype(np.uint8)
     assert alpha.shape == img.shape[:2] and alpha.dtype == np.uint8
     assert np.abs(alpha.astype(int) - ref_a).max() <= 1
     assert np.abs(fg.astype(int) - ref_f).max() <= 1
-    # GPU-assembled BGRA must equal camera colour + alpha
-    assert bgra.shape == img.shape[:2] + (4,)
-    assert np.array_equal(bgra[:, :, :3], img) and np.array_equal(bgra[:, :, 3], alpha)
+    # GPU-assembled RGBA must equal camera colour (in RGB order) + alpha
+    assert rgba.shape == img.shape[:2] + (4,)
+    assert np.array_equal(rgba[:, :, :3], img[:, :, ::-1]) and np.array_equal(rgba[:, :, 3], alpha)
 
 
 def test_engine_handles_resolution_and_ratio_changes(model_path):
@@ -63,22 +63,22 @@ def test_engine_handles_resolution_and_ratio_changes(model_path):
     a, _, _ = engine.process(_scene(320, 240))
     assert a.shape == (240, 320)
     engine.downsample_ratio = 0.5
-    a, f, bgra = engine.process(_scene(320, 240), want_bgra="foreground")
+    a, f, rgba = engine.process(_scene(320, 240), want_rgba="foreground")
     assert f is None and a.shape == (240, 320)
-    assert bgra.shape == (240, 320, 4) and np.array_equal(bgra[:, :, 3], a)
+    assert rgba.shape == (240, 320, 4) and np.array_equal(rgba[:, :, 3], a)
 
 
-def test_make_bgra():
+def test_make_rgba():
     bgr = np.zeros((2, 2, 3), np.uint8)
-    bgr[:] = (10, 20, 200)
+    bgr[:] = (10, 20, 200)  # B, G, R
     alpha = np.array([[0, 255], [128, 64]], np.uint8)
-    out = make_bgra(bgr, alpha)
+    out = make_rgba(bgr, alpha)
     assert out.shape == (2, 2, 4)
-    assert tuple(out[0, 1]) == (10, 20, 200, 255)
+    assert tuple(out[0, 1]) == (200, 20, 10, 255)  # R, G, B, A
     assert out[1, 0, 3] == 128
-    pm = make_bgra(bgr, alpha, premultiply=True)
+    pm = make_rgba(bgr, alpha, premultiply=True)
     assert tuple(pm[0, 0, :3]) == (0, 0, 0)
-    assert tuple(pm[0, 1, :3]) == (10, 20, 200)
+    assert tuple(pm[0, 1, :3]) == (200, 20, 10)
 
 
 def test_virtualcam_matted_composite(monkeypatch):

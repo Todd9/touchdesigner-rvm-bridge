@@ -9,19 +9,20 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-GL_BGRA_EXT = 0x80E1  # matches OpenCV's channel order, so no swizzle is needed
+GL_RGBA = 0x1908  # standard order; GL_BGRA was read as RGBA by receivers (R/B swapped)
 
 
-def make_bgra(bgr: np.ndarray, alpha: np.ndarray, premultiply: bool = False) -> np.ndarray:
+def make_rgba(bgr: np.ndarray, alpha: np.ndarray, premultiply: bool = False) -> np.ndarray:
+    """CPU fallback (used for premultiplied output or when matting is off)."""
     if premultiply:
         a3 = cv2.merge([alpha, alpha, alpha])
         bgr = cv2.multiply(bgr, a3, scale=1.0 / 255.0)
     b, g, r = cv2.split(bgr)
-    return cv2.merge([b, g, r, alpha])
+    return cv2.merge([r, g, b, alpha])
 
 
 class SpoutOutput:
-    """Sends BGRA frames as a Spout sender. Windows only (needs SpoutGL)."""
+    """Sends RGBA frames as a Spout sender. Windows only (needs SpoutGL)."""
 
     def __init__(self, sender_name: str, invert: bool = False):
         try:
@@ -43,12 +44,12 @@ class SpoutOutput:
         self.sender_name = name
         log.info("Spout sender '%s' ready", name)
 
-    def send(self, bgra: np.ndarray) -> bool:
+    def send(self, rgba: np.ndarray) -> bool:
         if self._sender is None:
             return False
-        frame = np.ascontiguousarray(bgra)
+        frame = np.ascontiguousarray(rgba)
         h, w = frame.shape[:2]
-        ok = self._sender.sendImage(frame, w, h, GL_BGRA_EXT, self.invert, 0)
+        ok = self._sender.sendImage(frame, w, h, GL_RGBA, self.invert, 0)
         self._sender.setFrameSync(self.sender_name)
         return bool(ok)
 

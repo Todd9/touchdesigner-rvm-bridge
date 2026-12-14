@@ -20,7 +20,7 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-WRAP_SUFFIX = "_bridge_v2.onnx"
+WRAP_SUFFIX = "_bridge_v3.onnx"
 _REC_IN = ["r1i", "r2i", "r3i", "r4i"]
 _REC_OUT = ["r1o", "r2o", "r3o", "r4o"]
 
@@ -33,7 +33,7 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
 
     New inputs:  ``src_bgr_u8`` [1, H, W, 3] uint8 (OpenCV frame, batch of 1)
     New outputs: ``pha_u8`` [1, 1, H, W] uint8, ``fgr_bgr_u8`` [1, H, W, 3] uint8,
-                 ``bgra_cam_u8`` / ``bgra_fgr_u8`` [1, H, W, 4] uint8: camera (or
+                 ``rgba_cam_u8`` / ``rgba_fgr_u8`` [1, H, W, 4] uint8: camera (or
                  predicted foreground) colour with alpha, ready for Spout.
     The recurrent inputs/outputs and ``downsample_ratio`` are unchanged.
     """
@@ -88,10 +88,12 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
     post += [
         helper.make_node("Transpose", ["bridge_fgr_u8_nchw"], ["bridge_fgr_u8_rgb"], perm=[0, 2, 3, 1]),
         helper.make_node("Gather", ["bridge_fgr_u8_rgb", "bridge_bgr_idx"], ["fgr_bgr_u8"], axis=3),
-        # BGRA assembled on the GPU so the CPU doesn't have to merge channels.
+        # RGBA assembled on the GPU (standard order for Spout receivers), so
+        # the CPU doesn't have to reorder or merge channels.
         helper.make_node("Transpose", ["pha_u8"], ["bridge_pha_nhwc"], perm=[0, 2, 3, 1]),
-        helper.make_node("Concat", ["src_bgr_u8", "bridge_pha_nhwc"], ["bgra_cam_u8"], axis=3),
-        helper.make_node("Concat", ["fgr_bgr_u8", "bridge_pha_nhwc"], ["bgra_fgr_u8"], axis=3),
+        helper.make_node("Gather", ["src_bgr_u8", "bridge_bgr_idx"], ["bridge_src_rgb_u8"], axis=3),
+        helper.make_node("Concat", ["bridge_src_rgb_u8", "bridge_pha_nhwc"], ["rgba_cam_u8"], axis=3),
+        helper.make_node("Concat", ["bridge_fgr_u8_rgb", "bridge_pha_nhwc"], ["rgba_fgr_u8"], axis=3),
     ]
 
     nodes = list(g.node)
@@ -104,8 +106,8 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
         [
             helper.make_tensor_value_info("pha_u8", TensorProto.UINT8, [1, 1, "height", "width"]),
             helper.make_tensor_value_info("fgr_bgr_u8", TensorProto.UINT8, [1, "height", "width", 3]),
-            helper.make_tensor_value_info("bgra_cam_u8", TensorProto.UINT8, [1, "height", "width", 4]),
-            helper.make_tensor_value_info("bgra_fgr_u8", TensorProto.UINT8, [1, "height", "width", 4]),
+            helper.make_tensor_value_info("rgba_cam_u8", TensorProto.UINT8, [1, "height", "width", 4]),
+            helper.make_tensor_value_info("rgba_fgr_u8", TensorProto.UINT8, [1, "height", "width", 4]),
         ]
         + keep
     )
@@ -209,11 +211,11 @@ class RVMEngine:
         self._rec = [self._ort.OrtValue.ortvalue_from_numpy(zero, self.device, 0) for _ in _REC_IN]
 
     # ---- inference ----------------------------------------------------------
-    def process(self, frame_bgr: np.ndarray, want_fgr: bool = False, want_bgra: str = ""):
+    def process(self, frame_bgr: np.ndarray, want_fgr: bool = False, want_rgba: str = ""):
         """Run one frame.
 
-        Returns (alpha HxW, fgr HxWx3 BGR or None, bgra HxWx4 or None), all uint8.
-        ``want_bgra``: "" for none, "camera" for camera colour + alpha,
+        Returns (alpha HxW, fgr HxWx3 BGR or None, rgba HxWx4 or None), all uint8.
+        ``want_rgba``: "" for none, "camera" for camera colour + alpha,
         "foreground" for RVM's predicted foreground colour + alpha.
         """
         h, w = frame_bgr.shape[:2]
@@ -232,8 +234,8 @@ class RVMEngine:
         # Only the outputs we need are copied back to the CPU; the rest stay on the GPU.
         binding.bind_output("pha_u8", "cpu")
         binding.bind_output("fgr_bgr_u8", "cpu" if want_fgr else self.device)
-        binding.bind_output("bgra_cam_u8", "cpu" if want_bgra == "camera" else self.device)
-        binding.bind_output("bgra_fgr_u8", "cpu" if want_bgra == "foreground" else self.device)
+        binding.bind_output("rgba_cam_u8", "cpu" if want_rgba == "camera" else self.device)
+        binding.bind_output("rgba_fgr_u8", "cpu" if want_rgba == "foreground" else self.device)
         for name in _REC_OUT:
             binding.bind_output(name, self.device)
 
@@ -242,10 +244,10 @@ class RVMEngine:
         self._rec = outs[4:8]
         alpha = outs[0].numpy()[0, 0]
         fgr = outs[1].numpy()[0] if want_fgr else None
-        bgra = None
-        if want_bgra == "camera":
-            bgra = outs[2].numpy()[0]
-        elif want_bgra == "foreground":
-            bgra = outs[3].numpy()[0]
+        rgba = None
+        if want_rgba == "camera":
+            rgba = outs[2].numpy()[0]
+        elif want_rgba == "foreground":
+            rgba = outs[3].numpy()[0]
         self.last_ms = (time.perf_counter() - t0) * 1000.0
-        return alpha, fgr, bgra
+        return alpha, fgr, rgba

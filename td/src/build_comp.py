@@ -58,7 +58,7 @@ def build():
 
     # ---------------- custom parameters ----------------
     pg = comp.appendCustomPage('Bridge')
-    p = first(pg.appendStr('Pythonexe', label='Python Exe')); p.default = 'python'; p.val = 'python'
+    p = first(pg.appendStr('Pythonexe', label='Python Exe')); p.default = 'py'; p.val = 'py'
     first(pg.appendFolder('Workingdir', label='Working Dir'))
     first(pg.appendStr('Extraargs', label='Extra Args'))
     p = first(pg.appendInt('Oscport', label='Bridge OSC Port')); p.default = 7400; p.val = 7400

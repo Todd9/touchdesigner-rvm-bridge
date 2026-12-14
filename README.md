@@ -64,7 +64,10 @@ If the log says `RVM ... on cpu`, the GPU isn't being used. See Troubleshooting.
    [`td/create_rvm_bridge_comp.py`](td/create_rvm_bridge_comp.py), then
    right-click it and choose **Run Script**. This builds an `rvm_bridge` component next to it.
 2. On the component's **Bridge** page:
-   - **Python Exe**: `C:\path\to\touchdesigner-rvm-bridge\.venv\Scripts\python.exe`
+   - **Python Exe**: `py` (the default, the Windows Python launcher) works if you
+     installed the requirements into your normal Python. If you used a venv, give
+     the full path instead: `C:\path\to\touchdesigner-rvm-bridge\.venv\Scripts\python.exe`.
+     Plain `python` often points at the Microsoft Store shortcut and fails.
    - **Working Dir**: `C:\path\to\touchdesigner-rvm-bridge`
    - Press **Start Bridge** (or turn on **Start With Project**).
 3. Choose your camera under **Camera › Device**. The component's output
