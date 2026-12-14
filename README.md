@@ -37,7 +37,7 @@ stay steadier than per-frame segmentation.
 ## Install
 
 ```bat
-git clone https://github.com/<you>/touchdesigner-rvm-bridge.git
+git clone https://github.com/Todd9/touchdesigner-rvm-bridge.git
 cd touchdesigner-rvm-bridge
 py -3.12 -m venv .venv
 .venv\Scripts\activate
