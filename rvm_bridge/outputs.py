@@ -78,6 +78,8 @@ class VirtualCamOutput:
     """
 
     ALPHA_BACKEND = "unitycapture"
+    # rgba_key meaning "fully opaque camera image": valid for every mode.
+    OPAQUE = "opaque"
     # Image the GPU should prepare for each mode when the driver takes RGBA.
     GPU_KEYS = {"raw": "rgba_raw_u8", "matted": "rgba_matted_u8", "alpha": "rgba_cam_u8"}
 
@@ -171,7 +173,7 @@ class VirtualCamOutput:
         CPU instead."""
         h, w = bgr.shape[:2]
         self._ensure(w, h, fps)
-        if rgba is not None and rgba_key != self.gpu_key():
+        if rgba is not None and rgba_key != self.OPAQUE and rgba_key != self.gpu_key():
             rgba = None
         a = alpha if alpha is not None else np.full((h, w), 255, np.uint8)
         if self._rgba_input:
@@ -184,7 +186,9 @@ class VirtualCamOutput:
             else:
                 out = make_rgba(bgr, np.full((h, w), 255, np.uint8))
         else:  # BGR-only driver (OBS)
-            if self.mode == "matted":
+            if alpha is None:
+                out = bgr  # opaque: matted == raw
+            elif self.mode == "matted":
                 out = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR) if rgba is not None else self._matted_cpu(bgr, a)
             else:
                 out = bgr

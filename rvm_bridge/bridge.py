@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import cv2
 import numpy as np
 
 from . import __version__
@@ -59,6 +60,7 @@ class Bridge:
 
         self.out_fps = 0.0
         self.latency_ms = 0.0
+        self.infer_ms = 0.0  # running average of the matting step (0 when off)
         # Per-stage time totals and counts for the periodic log line.
         self._stages = {k: [0.0, 0] for k in ("infer", "spout", "vcam", "preview")}
         self.outputs = OutputWorker(self)
@@ -426,18 +428,27 @@ class Bridge:
                 log.exception("Inference failed")
                 self.send("/rvm/error", f"inference: {exc}")
                 self.engine = None
+        # alpha None = matting off (or failed): the image is fully opaque, so
+        # every output is the same RGBA and is built once on the output thread.
         alpha = res.get("pha_u8")
-        if alpha is None:
-            alpha = np.full(frame.shape[:2], 255, np.uint8)
-        self._stage("infer", time.perf_counter() - t0)
+        dt = time.perf_counter() - t0
+        self._stage("infer", dt)
+        self.infer_ms = dt * 1000.0 if self.infer_ms == 0 else self.infer_ms * 0.9 + dt * 100.0
         self.outputs.submit((frame, alpha, res.get(spout_key), res.get(vcam_key), vcam_key, t_frame))
 
     def _output(self, job) -> None:
         """Output thread: Spout, virtual webcam, preview."""
         frame, alpha, spout_rgba, vcam_rgba, vcam_key, t_frame = job
-        t1 = time.perf_counter()
+        t1 = time.perf_counter()  # the shared conversion below counts toward "spout"
+        if alpha is None:
+            # Matting off: one fast conversion (alpha = 255) serves every
+            # output. Premultiplying and compositing change nothing at full
+            # opacity, so all modes share it.
+            opaque = cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
+            spout_rgba = vcam_rgba = opaque
+            vcam_key = VirtualCamOutput.OPAQUE
         if self.spout is not None:
-            if spout_rgba is None:  # matting off or failed: opaque camera image
+            if spout_rgba is None:  # matting failed for this frame
                 spout_rgba = make_rgba(frame, alpha)
             self.spout.send(spout_rgba)
             t2 = time.perf_counter()
@@ -476,7 +487,7 @@ class Bridge:
         scale = min(1.0, 640.0 / w)
         size = (int(w * scale), int(h * scale))
         f = cv2.resize(frame, size)
-        a = cv2.resize(alpha, size)
+        a = cv2.resize(alpha, size) if alpha is not None else np.full(size[::-1], 255, np.uint8)
         grey = np.full_like(f, 128)
         wa = a.astype(np.float32) / 255.0
         comp = cv2.blendLinear(f, grey, wa, 1.0 - wa)
@@ -502,7 +513,7 @@ class Bridge:
         self.send("/rvm/stats",
                   float(self.capture.measured_fps if live else 0.0),
                   float(self.out_fps if live else 0.0),
-                  float(self.engine.last_ms if self.engine else 0.0),
+                  float(self.infer_ms if live else 0.0),
                   float(self.latency_ms))
 
     def _shutdown(self) -> None:
