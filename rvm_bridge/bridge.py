@@ -227,8 +227,8 @@ class Bridge:
 
     def _h_vcam_mode(self, value, *args) -> None:
         value = str(value).lower()
-        if value not in ("raw", "matted"):
-            raise ValueError("vcam mode must be raw or matted")
+        if value not in ("raw", "matted", "alpha"):
+            raise ValueError("vcam mode must be raw, matted or alpha")
         self.cfg.virtualcam.mode = value
         self._on_output(self._sync_vcam)
 
@@ -408,6 +408,8 @@ class Bridge:
         # The wrapped model can assemble Spout's RGBA image on the GPU unless
         # premultiplied alpha was asked for (rare; done on the CPU instead).
         want_rgba = s.rgb_source if (spout_on and not s.premultiply) else ""
+        if not want_rgba and self.vcam is not None and self.cfg.virtualcam.mode == "alpha":
+            want_rgba = "camera"
         want_fgr = spout_on and s.premultiply and s.rgb_source == "foreground"
         t0 = time.perf_counter()
         alpha = fgr = rgba = None
@@ -437,7 +439,9 @@ class Bridge:
             t1 = t2
         if self.vcam is not None:
             try:
-                self.vcam.send(frame, alpha, self.capture.info.fps)
+                # Spout's RGBA is reused unless it was premultiplied.
+                reuse = rgba if not self.cfg.spout.premultiply else None
+                self.vcam.send(frame, alpha, self.capture.info.fps, rgba=reuse)
             except Exception as exc:
                 log.exception("Virtual webcam send failed")
                 self.send("/rvm/error", f"virtual webcam: {exc}")

@@ -30,7 +30,8 @@ def main(argv=None) -> int:
     ap.add_argument("--spout-name", help="Spout sender name")
     ap.add_argument("--no-spout", action="store_true", help="disable the Spout output")
     ap.add_argument("--vcam", action="store_true", help="enable the virtual webcam output")
-    ap.add_argument("--vcam-mode", choices=["raw", "matted"])
+    ap.add_argument("--vcam-mode", choices=["raw", "matted", "alpha"],
+                    help="alpha needs the Unity Capture driver")
     ap.add_argument("--osc-port", type=int, help="port the bridge listens on")
     ap.add_argument("--td-port", type=int, help="port TouchDesigner listens on")
     ap.add_argument("--preview", action="store_true", help="show a debug window (camera | alpha | composite)")

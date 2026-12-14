@@ -63,12 +63,20 @@ class SpoutOutput:
 
 
 class VirtualCamOutput:
-    """Optional virtual webcam via pyvirtualcam (OBS Virtual Camera or Unity
-    Capture driver must be installed). RGB only: no alpha channel.
+    """Optional virtual webcam via pyvirtualcam.
 
     mode "raw":    the untouched camera image (best for MediaPipe tracking)
     mode "matted": the person composited over a solid colour
+    mode "alpha":  the person with a real alpha channel. Needs the Unity
+                   Capture driver, which offers frames as ARGB32 to apps that
+                   ask for it (TouchDesigner's Video Device In, OBS). Apps that
+                   ignore alpha just see the camera image.
+
+    Driver needed: OBS Virtual Camera or Unity Capture for raw/matted; Unity
+    Capture for alpha (OBS's camera is YUV-only, so it can't carry alpha).
     """
+
+    ALPHA_BACKEND = "unitycapture"
 
     def __init__(self, backend: str = "", device: str = "", mode: str = "raw",
                  color: Sequence[int] = (0, 255, 0)):
@@ -82,8 +90,7 @@ class VirtualCamOutput:
         self.mode = mode
         self.set_color(color)
         self._cam = None
-        self._size = None
-        self._fps = None
+        self._key = None
         self._bg: Optional[np.ndarray] = None
 
     def set_color(self, rgb: Sequence[int]) -> None:
@@ -91,25 +98,48 @@ class VirtualCamOutput:
         self.color_bgr = (b, g, r)
         self._bg = None
 
+    def _backend_for_mode(self):
+        if self.mode != "alpha":
+            return self.backend
+        if self.backend and self.backend != self.ALPHA_BACKEND:
+            raise RuntimeError(f"alpha mode needs the Unity Capture driver; backend is set to '{self.backend}'")
+        return self.ALPHA_BACKEND
+
     def _ensure(self, w: int, h: int, fps: float) -> None:
         fps = fps if fps and fps > 0 else 30.0
-        if self._cam is not None and self._size == (w, h) and self._fps == fps:
+        pvc = self._pyvirtualcam
+        fmt = pvc.PixelFormat.RGBA if self.mode == "alpha" else pvc.PixelFormat.BGR
+        backend = self._backend_for_mode()
+        key = (w, h, fps, fmt, backend)
+        if self._cam is not None and self._key == key:
             return
         self.close()
-        pvc = self._pyvirtualcam
-        self._cam = pvc.Camera(width=w, height=h, fps=fps, fmt=pvc.PixelFormat.BGR,
-                               backend=self.backend, device=self.device)
-        self._size, self._fps = (w, h), fps
-        log.info("Virtual webcam '%s' (%s) %dx%d@%g", self._cam.device, self._cam.backend, w, h, fps)
+        try:
+            self._cam = pvc.Camera(width=w, height=h, fps=fps, fmt=fmt, backend=backend, device=self.device)
+        except Exception as exc:
+            if self.mode == "alpha":
+                raise RuntimeError(f"alpha mode needs the Unity Capture driver installed ({exc})") from exc
+            raise
+        self._key = key
+        log.info("Virtual webcam '%s' (%s) %dx%d@%g %s", self._cam.device, self._cam.backend, w, h, fps,
+                 "RGBA" if self.mode == "alpha" else "RGB")
 
     @property
     def device_name(self) -> str:
         return self._cam.device if self._cam is not None else ""
 
-    def send(self, bgr: np.ndarray, alpha: Optional[np.ndarray], fps: float) -> None:
+    def send(self, bgr: np.ndarray, alpha: Optional[np.ndarray], fps: float,
+             rgba: Optional[np.ndarray] = None) -> None:
+        """``rgba`` (HxWx4, RGBA order) is reused for alpha mode when the
+        engine already built it on the GPU; otherwise it's made here."""
         h, w = bgr.shape[:2]
         self._ensure(w, h, fps)
-        if self.mode == "matted" and alpha is not None:
+        if self.mode == "alpha":
+            if rgba is None:
+                a = alpha if alpha is not None else np.full((h, w), 255, np.uint8)
+                rgba = make_rgba(bgr, a)
+            out = rgba
+        elif self.mode == "matted" and alpha is not None:
             if self._bg is None or self._bg.shape[:2] != (h, w):
                 self._bg = np.empty((h, w, 3), np.uint8)
                 self._bg[:] = self.color_bgr
@@ -126,3 +156,4 @@ class VirtualCamOutput:
             except Exception:  # pragma: no cover
                 pass
             self._cam = None
+            self._key = None

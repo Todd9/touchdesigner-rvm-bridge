@@ -118,7 +118,7 @@ def build():
     first(pg.appendToggle('Premultiply', label='Premultiply Alpha'))
     first(pg.appendToggle('Vcam', label='Virtual Webcam'))
     p = first(pg.appendMenu('Vcammode', label='Virtual Webcam Image'))
-    p.menuNames = ['raw', 'matted']; p.menuLabels = ['Raw Camera', 'Person Over Colour']; p.val = 'raw'
+    p.menuNames = ['raw', 'matted', 'alpha']; p.menuLabels = ['Raw Camera', 'Person Over Colour', 'Person With Alpha (Unity Capture)']; p.val = 'raw'
     rgb = pg.appendRGB('Vcamcolor', label='Virtual Webcam Colour')
     for par, v in zip(rgb, (0.0, 1.0, 0.0)):
         par.default = v

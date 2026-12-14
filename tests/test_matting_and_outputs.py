@@ -84,9 +84,12 @@ def test_make_rgba():
 def test_virtualcam_matted_composite(monkeypatch):
     sent = []
 
+    opened = []
+
     class FakeCam:
         def __init__(self, width, height, fps, fmt, backend, device):
             self.device, self.backend = "fake", backend or "fake"
+            opened.append((fmt, backend))
 
         def send(self, frame):
             sent.append(frame.copy())
@@ -94,7 +97,7 @@ def test_virtualcam_matted_composite(monkeypatch):
         def close(self):
             pass
 
-    fake = types.SimpleNamespace(Camera=FakeCam, PixelFormat=types.SimpleNamespace(BGR="BGR"))
+    fake = types.SimpleNamespace(Camera=FakeCam, PixelFormat=types.SimpleNamespace(BGR="BGR", RGBA="RGBA"))
     monkeypatch.setitem(sys.modules, "pyvirtualcam", fake)
 
     vc = VirtualCamOutput(mode="matted", color=(0, 255, 0))
@@ -109,6 +112,24 @@ def test_virtualcam_matted_composite(monkeypatch):
     vc.mode = "raw"
     vc.send(frame, alpha, 60)
     assert np.array_equal(sent[-1], frame)
+    assert len(opened) == 1  # same format: camera kept open
+
+    # alpha mode: reopens as RGBA on Unity Capture, sends colour + alpha
+    vc.mode = "alpha"
+    vc.send(frame, alpha, 60)
+    assert opened[-1] == ("RGBA", "unitycapture")
+    out = sent[-1]
+    assert out.shape == (4, 4, 4)
+    assert np.array_equal(out[:, :, 3], alpha) and np.array_equal(out[:, :, :3], frame[:, :, ::-1])
+    # a ready-made RGBA from the GPU is passed straight through
+    ready = np.zeros((4, 4, 4), np.uint8)
+    vc.send(frame, alpha, 60, rgba=ready)
+    assert sent[-1] is not ready and np.array_equal(sent[-1], ready)
+
+    # alpha can't work on the OBS driver
+    obs = VirtualCamOutput(backend="obs", mode="alpha")
+    with pytest.raises(RuntimeError, match="Unity Capture"):
+        obs.send(frame, alpha, 60)
 
 
 def test_config_roundtrip(tmp_path):

@@ -30,9 +30,9 @@ stay steadier than per-frame segmentation.
 - Windows 10/11 and an NVIDIA RTX GPU with a current driver
 - Python 3.10–3.13. This is a separate install from TouchDesigner's built-in Python.
 - TouchDesigner 2023 or newer
-- Optional, for the virtual webcam output: [OBS Studio](https://obsproject.com)
-  (provides the "OBS Virtual Camera" driver) or the
-  [Unity Capture](https://github.com/schellingb/UnityCapture) driver
+- Optional, for the virtual webcam output: the
+  [Unity Capture](https://github.com/schellingb/UnityCapture) driver (needed for
+  alpha), or [OBS Studio](https://obsproject.com) (provides "OBS Virtual Camera")
 
 ## Install
 
@@ -93,7 +93,7 @@ through OSC whether or not it launched it.
 | Matting | Reset Temporal State | Clears RVM's memory of previous frames if it gets stuck on something wrong |
 | Outputs | Spout RGB | Camera image, or RVM's predicted foreground (removes background colour spill on edges) |
 | Outputs | Flip / Premultiply | Spout image options |
-| Outputs | Virtual Webcam / Image / Colour | Optional webcam output, raw or composited over a colour |
+| Outputs | Virtual Webcam / Image / Colour | Optional webcam output: raw, composited over a colour, or with alpha |
 
 ## Camera selection that survives reordering
 
@@ -132,12 +132,31 @@ Other tips:
 
 ## Virtual webcam
 
-Turn it on with **Outputs › Virtual Webcam** or `--vcam`. It needs the OBS
-Virtual Camera or Unity Capture driver, and OBS itself must not be using the
-OBS virtual camera at the same time. The output is RGB only (no alpha).
+Turn it on with **Outputs › Virtual Webcam** or `--vcam`. Choose the image with
+**Virtual Webcam Image** or `--vcam-mode`:
 
-- **Raw:** the untouched camera image. Since the bridge owns the camera, this is how other apps can still use it.
-- **Matted:** the person composited over **Colour**.
+| Mode | What apps receive | Driver needed |
+|---|---|---|
+| **Raw** | The untouched camera image. Since the bridge owns the camera, this is how other apps can still use it | OBS Virtual Camera or Unity Capture |
+| **Matted** | The person composited over **Colour** | OBS Virtual Camera or Unity Capture |
+| **Alpha** | The person with a real alpha channel | Unity Capture only |
+
+**Alpha mode** works the way some commercial virtual cameras deliver
+transparency: the [Unity Capture](https://github.com/schellingb/UnityCapture)
+driver offers its frames to Windows apps as 32-bit ARGB. Apps that ask for that
+format (TouchDesigner's Video Device In TOP, OBS with *Video Format: ARGB*) get
+the alpha; apps that don't (Zoom, browsers) just see the camera image. OBS's own
+virtual camera only outputs YUV, so it can't carry alpha.
+
+To install Unity Capture, download the repository, put its `Install` folder
+somewhere permanent (the driver is registered from that location), and run
+`Install.bat`. If registering fails, right-click it and choose *Run as
+administrator*. If OBS is installed too, set
+`virtualcam.backend` to `"unitycapture"` in the config file so raw and matted
+mode also use Unity Capture. Alpha mode always does.
+
+Spout is still the better route into TouchDesigner: it hands over a GPU texture
+directly, while a virtual webcam goes through shared memory and DirectShow.
 
 For MediaPipe in TouchDesigner, the
 [torinmb MediaPipe plugin](https://github.com/torinmb/mediapipe-touchdesigner)
@@ -168,7 +187,7 @@ change with `--osc-port` / `--td-port` or the config file).
 | `/rvm/spout/name` | `string` |
 | `/rvm/spout/source` | `camera` \| `foreground` |
 | `/rvm/vcam/enable` | `0/1` |
-| `/rvm/vcam/mode` | `raw` \| `matted` |
+| `/rvm/vcam/mode` | `raw` \| `matted` \| `alpha` |
 | `/rvm/vcam/color` | `r g b` (0–1 or 0–255) |
 | `/rvm/save` | Writes current settings to the config file |
 | `/rvm/quit` | Exits the bridge |

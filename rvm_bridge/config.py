@@ -99,7 +99,9 @@ class VirtualCamConfig:
     enabled: bool = False
     backend: str = ""  # "" = auto, "obs" or "unitycapture"
     device: str = ""  # backend-specific device name; "" = default
-    mode: str = "raw"  # "raw" = untouched camera, "matted" = person over colour
+    # "raw" = untouched camera, "matted" = person over colour,
+    # "alpha" = person with alpha (Unity Capture driver only)
+    mode: str = "raw"
     color: list = field(default_factory=lambda: [0, 255, 0])  # RGB background for "matted"
 
 
