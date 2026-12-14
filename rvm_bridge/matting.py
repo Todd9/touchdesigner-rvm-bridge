@@ -20,11 +20,12 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-WRAP_SUFFIX = "_bridge_v4.onnx"
+WRAP_SUFFIX = "_bridge_v5.onnx"
 _REC_IN = ["r1i", "r2i", "r3i", "r4i"]
 _REC_OUT = ["r1o", "r2o", "r3o", "r4o"]
 # Image outputs of the wrapped model, in binding order.
-IMAGE_OUTPUTS = ["pha_u8", "fgr_bgr_u8", "rgba_cam_u8", "rgba_fgr_u8", "rgba_cam_pm_u8", "rgba_fgr_pm_u8"]
+IMAGE_OUTPUTS = ["pha_u8", "fgr_bgr_u8", "rgba_cam_u8", "rgba_fgr_u8", "rgba_cam_pm_u8", "rgba_fgr_pm_u8",
+                 "rgba_raw_u8", "rgba_matted_u8"]
 
 
 # --------------------------------------------------------------------------
@@ -38,6 +39,9 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
                  ``rgba_cam_u8`` / ``rgba_fgr_u8`` [1, H, W, 4] uint8: camera (or
                  predicted foreground) colour with straight alpha, and
                  ``rgba_cam_pm_u8`` / ``rgba_fgr_pm_u8``: the same premultiplied.
+                 ``rgba_raw_u8``: camera colour, opaque.
+                 ``rgba_matted_u8``: person over the ``bg_rgb`` colour, opaque.
+    New input:   ``bg_rgb`` [3] float32 in 0..1, the colour for rgba_matted_u8.
     The recurrent inputs/outputs and ``downsample_ratio`` are unchanged.
     """
     import onnx
@@ -60,6 +64,10 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
         numpy_helper.from_array(np.array(0.5, dtype=np.float32), "bridge_half"),
         numpy_helper.from_array(np.array(0.0, dtype=np.float32), "bridge_zero"),
         numpy_helper.from_array(np.array([2, 1, 0], dtype=np.int64), "bridge_bgr_idx"),
+    ]
+    g.input.append(helper.make_tensor_value_info("bg_rgb", TensorProto.FLOAT, [3]))
+    consts += [
+        numpy_helper.from_array(np.array([1, 1, 1, 3], dtype=np.int64), "bridge_bg_shape"),
     ]
     g.initializer.extend(consts)
 
@@ -108,7 +116,19 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
     post += [
         helper.make_node("Concat", ["bridge_cam_pm_u8", "bridge_pha_nhwc"], ["rgba_cam_pm_u8"], axis=3),
         helper.make_node("Concat", ["bridge_fgr_pm_u8", "bridge_pha_nhwc"], ["rgba_fgr_pm_u8"], axis=3),
+        # Opaque alpha plane (255) and the virtual-webcam images.
+        helper.make_node("Shape", ["bridge_pha_nhwc"], ["bridge_pha_shape"]),
+        helper.make_node("ConstantOfShape", ["bridge_pha_shape"], ["bridge_opaque"],
+                         value=helper.make_tensor("bridge_255_u8", TensorProto.UINT8, [1], [255])),
+        helper.make_node("Concat", ["bridge_src_rgb_u8", "bridge_opaque"], ["rgba_raw_u8"], axis=3),
+        # matted = bg + (camera - bg) * alpha
+        helper.make_node("Reshape", ["bg_rgb", "bridge_bg_shape"], ["bridge_bg_nhwc"]),
+        helper.make_node("Sub", ["bridge_src_rgb", "bridge_bg_nhwc"], ["bridge_matted_d"]),
+        helper.make_node("Mul", ["bridge_matted_d", "bridge_pha_f_nhwc"], ["bridge_matted_m"]),
+        helper.make_node("Add", ["bridge_matted_m", "bridge_bg_nhwc"], ["bridge_matted_f"]),
     ]
+    post += to_u8("bridge_matted_f", "bridge_matted_u8")
+    post.append(helper.make_node("Concat", ["bridge_matted_u8", "bridge_opaque"], ["rgba_matted_u8"], axis=3))
 
     nodes = list(g.node)
     del g.node[:]
@@ -124,6 +144,8 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
             helper.make_tensor_value_info("rgba_fgr_u8", TensorProto.UINT8, [1, "height", "width", 4]),
             helper.make_tensor_value_info("rgba_cam_pm_u8", TensorProto.UINT8, [1, "height", "width", 4]),
             helper.make_tensor_value_info("rgba_fgr_pm_u8", TensorProto.UINT8, [1, "height", "width", 4]),
+            helper.make_tensor_value_info("rgba_raw_u8", TensorProto.UINT8, [1, "height", "width", 4]),
+            helper.make_tensor_value_info("rgba_matted_u8", TensorProto.UINT8, [1, "height", "width", 4]),
         ]
         + keep
     )
@@ -227,13 +249,14 @@ class RVMEngine:
         self._rec = [self._ort.OrtValue.ortvalue_from_numpy(zero, self.device, 0) for _ in _REC_IN]
 
     # ---- inference ----------------------------------------------------------
-    def process(self, frame_bgr: np.ndarray, outputs=("pha_u8",)) -> dict:
+    def process(self, frame_bgr: np.ndarray, outputs=("pha_u8",), bg_rgb=(0.0, 1.0, 0.0)) -> dict:
         """Run one frame.
 
         ``outputs`` names the images to copy back to the CPU (see
         IMAGE_OUTPUTS); everything else stays on the GPU. Returns a dict of
         name -> uint8 array without the batch axis: ``pha_u8`` is HxW,
-        ``fgr_bgr_u8`` HxWx3 (BGR), ``rgba_*`` HxWx4 (RGBA).
+        ``fgr_bgr_u8`` HxWx3 (BGR), ``rgba_*`` HxWx4 (RGBA). ``bg_rgb`` (0..1)
+        is the background colour for ``rgba_matted_u8``.
         """
         h, w = frame_bgr.shape[:2]
         if self._shape != (h, w):
@@ -247,6 +270,7 @@ class RVMEngine:
         for name, val in zip(_REC_IN, self._rec):
             binding.bind_ortvalue_input(name, val)
         binding.bind_cpu_input("downsample_ratio", np.array([self._ratio], dtype=np.float32))
+        binding.bind_cpu_input("bg_rgb", np.asarray(bg_rgb, dtype=np.float32).reshape(3))
 
         wanted = set(outputs)
         for name in IMAGE_OUTPUTS:

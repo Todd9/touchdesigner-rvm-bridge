@@ -151,9 +151,10 @@ virtual camera only outputs YUV, so it can't carry alpha.
 To install Unity Capture, download the repository, put its `Install` folder
 somewhere permanent (the driver is registered from that location), and run
 `Install.bat`. If registering fails, right-click it and choose *Run as
-administrator*. If OBS is installed too, set
-`virtualcam.backend` to `"unitycapture"` in the config file so raw and matted
-mode also use Unity Capture. Alpha mode always does.
+administrator*. With no backend configured, the bridge uses Unity Capture when it's installed
+and falls back to OBS's camera otherwise. Unity Capture is also the faster
+choice: it accepts RGBA, so every mode is sent as an image the GPU has already
+built. Set `virtualcam.backend` to `"obs"` in the config file to force OBS.
 
 **Getting the alpha in the receiving app:** Unity Capture offers every
 resolution twice, first as 24-bit RGB (no alpha) and then as 32-bit ARGB. Apps

@@ -68,6 +68,16 @@ def test_wrapped_model_matches_original(model_path):
         assert np.abs(pm[:, :, :3].astype(float) - ref).max() <= 1.0
         assert np.array_equal(pm[:, :, 3], alpha)
 
+    # raw = opaque camera; matted = bg + (camera - bg) * alpha, opaque
+    out = engine.process(img, outputs=("pha_u8", "rgba_raw_u8", "rgba_matted_u8"), bg_rgb=(0.0, 0.0, 1.0))
+    assert np.array_equal(out["rgba_raw_u8"][:, :, :3], img[:, :, ::-1])
+    assert (out["rgba_raw_u8"][:, :, 3] == 255).all() and (out["rgba_matted_u8"][:, :, 3] == 255).all()
+    cam = img[:, :, ::-1] / 255.0
+    bg = np.array([0.0, 0.0, 1.0])
+    # alpha from the model (unrounded) isn't exposed, so allow quantisation error
+    ref = (bg + (cam - bg) * (out["pha_u8"][..., None] / 255.0)) * 255
+    assert np.abs(out["rgba_matted_u8"][:, :, :3].astype(float) - ref).max() <= 2.0
+
 
 def test_engine_handles_resolution_and_ratio_changes(model_path):
     from rvm_bridge.matting import RVMEngine
@@ -95,52 +105,85 @@ def test_make_rgba():
     assert tuple(pm[0, 1, :3]) == (200, 20, 10)
 
 
-def test_virtualcam_matted_composite(monkeypatch):
-    sent = []
-
-    opened = []
+def _fake_pyvirtualcam(monkeypatch, available=("unitycapture", "obs")):
+    log = {"opened": [], "sent": []}
 
     class FakeCam:
         def __init__(self, width, height, fps, fmt, backend, device):
-            self.device, self.backend = "fake", backend or "fake"
-            opened.append((fmt, backend))
+            backend = backend or available[-1]
+            if backend not in available:
+                raise RuntimeError(f"{backend} not installed")
+            if backend == "obs" and fmt == "RGBA":
+                raise RuntimeError("Unsupported image format.")
+            self.device, self.backend = "fake", backend
+            log["opened"].append((fmt, backend))
 
         def send(self, frame):
-            sent.append(frame.copy())
+            log["sent"].append(frame.copy())
 
         def close(self):
             pass
 
     fake = types.SimpleNamespace(Camera=FakeCam, PixelFormat=types.SimpleNamespace(BGR="BGR", RGBA="RGBA"))
     monkeypatch.setitem(sys.modules, "pyvirtualcam", fake)
+    return log
 
-    vc = VirtualCamOutput(mode="matted", color=(0, 255, 0))
+
+def _vc_inputs():
     frame = np.full((4, 4, 3), 200, np.uint8)
+    frame[..., 0] = 50  # B=50, G=200, R=200
     alpha = np.zeros((4, 4), np.uint8)
     alpha[:, 2:] = 255
-    vc.send(frame, alpha, 60)
-    out = sent[-1]
-    assert tuple(out[0, 0]) == (0, 255, 0)  # background -> colour (BGR)
-    assert tuple(out[0, 3]) == (200, 200, 200)  # person kept
+    return frame, alpha
+
+
+def test_virtualcam_unity_capture_modes(monkeypatch):
+    log = _fake_pyvirtualcam(monkeypatch)
+    frame, alpha = _vc_inputs()
+    vc = VirtualCamOutput(mode="matted", color=(0, 255, 0))
+    assert vc.gpu_key() == "rgba_matted_u8"  # auto backend prefers Unity Capture (RGBA)
+
+    vc.send(frame, alpha, 60)  # no GPU image: CPU fallback
+    assert log["opened"] == [("RGBA", "unitycapture")]
+    out = log["sent"][-1]
+    assert tuple(out[0, 0]) == (0, 255, 0, 255)  # background colour, opaque
+    assert tuple(out[0, 3]) == (200, 200, 50, 255)  # person, RGB order
+
+    gpu = np.full((4, 4, 4), 7, np.uint8)
+    vc.send(frame, alpha, 60, rgba=gpu, rgba_key="rgba_matted_u8")
+    assert np.array_equal(log["sent"][-1], gpu)  # GPU image passed straight through
+    vc.send(frame, alpha, 60, rgba=gpu, rgba_key="rgba_cam_u8")  # stale key: ignored
+    assert not np.array_equal(log["sent"][-1], gpu)
 
     vc.mode = "raw"
+    assert vc.gpu_key() == "rgba_raw_u8"
     vc.send(frame, alpha, 60)
-    assert np.array_equal(sent[-1], frame)
-    assert len(opened) == 1  # same format: camera kept open
+    assert np.array_equal(log["sent"][-1][:, :, :3], frame[:, :, ::-1])
+    assert (log["sent"][-1][:, :, 3] == 255).all()
 
-    # alpha mode: reopens as RGBA on Unity Capture, sends colour + alpha
     vc.mode = "alpha"
     vc.send(frame, alpha, 60)
-    assert opened[-1] == ("RGBA", "unitycapture")
-    out = sent[-1]
-    assert out.shape == (4, 4, 4)
-    assert np.array_equal(out[:, :, 3], alpha) and np.array_equal(out[:, :, :3], frame[:, :, ::-1])
-    # a ready-made RGBA from the GPU is passed straight through
-    ready = np.zeros((4, 4, 4), np.uint8)
-    vc.send(frame, alpha, 60, rgba=ready)
-    assert sent[-1] is not ready and np.array_equal(sent[-1], ready)
+    assert np.array_equal(log["sent"][-1][:, :, 3], alpha)
+    assert len(log["opened"]) == 1  # same driver and format: never reopened
 
-    # alpha can't work on the OBS driver
+
+def test_virtualcam_obs_fallback(monkeypatch):
+    log = _fake_pyvirtualcam(monkeypatch, available=("obs",))
+    frame, alpha = _vc_inputs()
+    vc = VirtualCamOutput(mode="raw")
+    vc.send(frame, alpha, 60)
+    assert log["opened"] == [("BGR", "obs")]  # Unity Capture missing -> OBS, 3-channel
+    assert vc.gpu_key() is None and np.array_equal(log["sent"][-1], frame)
+
+    vc.mode = "matted"
+    gpu = np.zeros((4, 4, 4), np.uint8)
+    gpu[..., 0] = 255  # pure red RGBA
+    vc.send(frame, alpha, 60, rgba=gpu, rgba_key="rgba_matted_u8")
+    assert tuple(log["sent"][-1][0, 0]) == (0, 0, 255)  # converted to BGR
+
+    vc.mode = "alpha"
+    with pytest.raises(RuntimeError, match="Unity Capture"):
+        vc.send(frame, alpha, 60)
     obs = VirtualCamOutput(backend="obs", mode="alpha")
     with pytest.raises(RuntimeError, match="Unity Capture"):
         obs.send(frame, alpha, 60)

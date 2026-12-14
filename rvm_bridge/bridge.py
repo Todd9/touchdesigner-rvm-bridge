@@ -406,21 +406,22 @@ class Bridge:
 
         Spout and the alpha virtual webcam each get their own RGBA image built
         on the GPU: Spout's follows the Spout RGB and Premultiply settings,
-        while the virtual webcam always gets straight (non-premultiplied)
-        camera colour."""
+        and the virtual webcam's matches its mode (raw, matted, or straight
+        alpha)."""
         s = self.cfg.spout
         spout_key = vcam_key = None
         if self.spout is not None:
             spout_key = "rgba_{}{}_u8".format("fgr" if s.rgb_source == "foreground" else "cam",
                                               "_pm" if s.premultiply else "")
-        if self.vcam is not None and self.cfg.virtualcam.mode == "alpha":
-            vcam_key = "rgba_cam_u8"
+        if self.vcam is not None:
+            vcam_key = self.vcam.gpu_key()
         t0 = time.perf_counter()
         res = {}
         if self.cfg.matting_enabled and self.engine is not None:
             wanted = {"pha_u8"} | {k for k in (spout_key, vcam_key) if k}
             try:
-                res = self.engine.process(frame, outputs=wanted)
+                bg = self.vcam.color_rgb01 if self.vcam is not None else (0.0, 1.0, 0.0)
+                res = self.engine.process(frame, outputs=wanted, bg_rgb=bg)
             except Exception as exc:
                 log.exception("Inference failed")
                 self.send("/rvm/error", f"inference: {exc}")
@@ -429,11 +430,11 @@ class Bridge:
         if alpha is None:
             alpha = np.full(frame.shape[:2], 255, np.uint8)
         self._stage("infer", time.perf_counter() - t0)
-        self.outputs.submit((frame, alpha, res.get(spout_key), res.get(vcam_key), t_frame))
+        self.outputs.submit((frame, alpha, res.get(spout_key), res.get(vcam_key), vcam_key, t_frame))
 
     def _output(self, job) -> None:
         """Output thread: Spout, virtual webcam, preview."""
-        frame, alpha, spout_rgba, vcam_rgba, t_frame = job
+        frame, alpha, spout_rgba, vcam_rgba, vcam_key, t_frame = job
         t1 = time.perf_counter()
         if self.spout is not None:
             if spout_rgba is None:  # matting off or failed: opaque camera image
@@ -444,7 +445,7 @@ class Bridge:
             t1 = t2
         if self.vcam is not None:
             try:
-                self.vcam.send(frame, alpha, self.capture.info.fps, rgba=vcam_rgba)
+                self.vcam.send(frame, alpha, self.capture.info.fps, rgba=vcam_rgba, rgba_key=vcam_key)
             except Exception as exc:
                 log.exception("Virtual webcam send failed")
                 self.send("/rvm/error", f"virtual webcam: {exc}")
