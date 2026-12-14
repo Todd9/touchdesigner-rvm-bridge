@@ -57,6 +57,9 @@ class Bridge:
 
         self.out_fps = 0.0
         self.latency_ms = 0.0
+        # Rolling per-stage times (ms) for the periodic log line.
+        self._stage_sum = {"infer": 0.0, "spout": 0.0, "vcam": 0.0, "preview": 0.0}
+        self._stage_n = 0
         self._last_out = 0.0
         self._heartbeat = 0
 
@@ -389,6 +392,8 @@ class Bridge:
 
     def _process(self, frame: np.ndarray, t_frame: float) -> None:
         want_fgr = self.spout is not None and self.cfg.spout.rgb_source == "foreground"
+        st = self._stage_sum
+        t0 = time.perf_counter()
         alpha = None
         fgr = None
         if self.cfg.matting_enabled and self.engine is not None:
@@ -400,10 +405,14 @@ class Bridge:
                 self.engine = None
         if alpha is None:
             alpha = np.full(frame.shape[:2], 255, np.uint8)
+        t1 = time.perf_counter()
+        st["infer"] += t1 - t0
 
         if self.spout is not None:
             rgb = fgr if fgr is not None else frame
             self.spout.send(make_bgra(rgb, alpha, self.cfg.spout.premultiply))
+        t2 = time.perf_counter()
+        st["spout"] += t2 - t1
         if self.vcam is not None:
             try:
                 self.vcam.send(frame, alpha, self.capture.info.fps)
@@ -414,10 +423,14 @@ class Bridge:
                 self.vcam.close()
                 self.vcam = None
 
+        t3 = time.perf_counter()
+        st["vcam"] += t3 - t2
         if self.preview:
             self._show_preview(frame, alpha)
 
         done = time.perf_counter()
+        st["preview"] += done - t3
+        self._stage_n += 1
         self.latency_ms = (done - t_frame) * 1000.0
         if self._last_out:
             dt = done - self._last_out
@@ -445,9 +458,17 @@ class Bridge:
     def _log_stats(self) -> None:
         if self.capture.state != LIVE:
             return
-        log.info("camera %.1f fps | output %.1f fps | inference %.1f ms | latency %.1f ms",
-                 self.capture.measured_fps, self.out_fps,
-                 self.engine.last_ms if self.engine else 0.0, self.latency_ms)
+        n = max(self._stage_n, 1)
+        avg = {k: v * 1000.0 / n for k, v in self._stage_sum.items()}
+        parts = [f"matting {avg['infer']:.1f}", f"spout {avg['spout']:.1f}"]
+        if self.vcam is not None:
+            parts.append(f"vcam {avg['vcam']:.1f}")
+        if self.preview:
+            parts.append(f"preview {avg['preview']:.1f}")
+        log.info("camera %.1f fps | output %.1f fps | latency %.1f ms | per frame (avg ms): %s",
+                 self.capture.measured_fps, self.out_fps, self.latency_ms, ", ".join(parts))
+        self._stage_sum = {k: 0.0 for k in self._stage_sum}
+        self._stage_n = 0
 
     def _beat(self) -> None:
         self._heartbeat += 1
