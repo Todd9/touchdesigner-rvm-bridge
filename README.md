@@ -155,6 +155,12 @@ administrator*. If OBS is installed too, set
 `virtualcam.backend` to `"unitycapture"` in the config file so raw and matted
 mode also use Unity Capture. Alpha mode always does.
 
+**Getting the alpha in the receiving app:** Unity Capture offers every
+resolution twice, first as 24-bit RGB (no alpha) and then as 32-bit ARGB. Apps
+that simply take the first matching mode get the 24-bit one, so you have to pick
+the 32-bit/ARGB mode explicitly (in OBS: *Video Format: ARGB*). The virtual
+webcam always sends straight (non-premultiplied) alpha.
+
 Spout is still the better route into TouchDesigner: it hands over a GPU texture
 directly, while a virtual webcam goes through shared memory and DirectShow.
 

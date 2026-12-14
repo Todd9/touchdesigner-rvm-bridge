@@ -20,9 +20,11 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-WRAP_SUFFIX = "_bridge_v3.onnx"
+WRAP_SUFFIX = "_bridge_v4.onnx"
 _REC_IN = ["r1i", "r2i", "r3i", "r4i"]
 _REC_OUT = ["r1o", "r2o", "r3o", "r4o"]
+# Image outputs of the wrapped model, in binding order.
+IMAGE_OUTPUTS = ["pha_u8", "fgr_bgr_u8", "rgba_cam_u8", "rgba_fgr_u8", "rgba_cam_pm_u8", "rgba_fgr_pm_u8"]
 
 
 # --------------------------------------------------------------------------
@@ -34,7 +36,8 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
     New inputs:  ``src_bgr_u8`` [1, H, W, 3] uint8 (OpenCV frame, batch of 1)
     New outputs: ``pha_u8`` [1, 1, H, W] uint8, ``fgr_bgr_u8`` [1, H, W, 3] uint8,
                  ``rgba_cam_u8`` / ``rgba_fgr_u8`` [1, H, W, 4] uint8: camera (or
-                 predicted foreground) colour with alpha, ready for Spout.
+                 predicted foreground) colour with straight alpha, and
+                 ``rgba_cam_pm_u8`` / ``rgba_fgr_pm_u8``: the same premultiplied.
     The recurrent inputs/outputs and ``downsample_ratio`` are unchanged.
     """
     import onnx
@@ -94,6 +97,17 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
         helper.make_node("Gather", ["src_bgr_u8", "bridge_bgr_idx"], ["bridge_src_rgb_u8"], axis=3),
         helper.make_node("Concat", ["bridge_src_rgb_u8", "bridge_pha_nhwc"], ["rgba_cam_u8"], axis=3),
         helper.make_node("Concat", ["bridge_fgr_u8_rgb", "bridge_pha_nhwc"], ["rgba_fgr_u8"], axis=3),
+        # Premultiplied versions, computed in float before rounding.
+        helper.make_node("Transpose", ["pha_u8_f"], ["bridge_pha_f_nhwc"], perm=[0, 2, 3, 1]),
+        helper.make_node("Mul", ["bridge_src_rgb", "bridge_pha_f_nhwc"], ["bridge_cam_pm_f"]),
+        helper.make_node("Transpose", ["bridge_fgr_u8_nchw_f"], ["bridge_fgr_f_nhwc"], perm=[0, 2, 3, 1]),
+        helper.make_node("Mul", ["bridge_fgr_f_nhwc", "bridge_pha_f_nhwc"], ["bridge_fgr_pm_f"]),
+    ]
+    post += to_u8("bridge_cam_pm_f", "bridge_cam_pm_u8")
+    post += to_u8("bridge_fgr_pm_f", "bridge_fgr_pm_u8")
+    post += [
+        helper.make_node("Concat", ["bridge_cam_pm_u8", "bridge_pha_nhwc"], ["rgba_cam_pm_u8"], axis=3),
+        helper.make_node("Concat", ["bridge_fgr_pm_u8", "bridge_pha_nhwc"], ["rgba_fgr_pm_u8"], axis=3),
     ]
 
     nodes = list(g.node)
@@ -108,6 +122,8 @@ def wrap_model(src_path: Path, dst_path: Path) -> Path:
             helper.make_tensor_value_info("fgr_bgr_u8", TensorProto.UINT8, [1, "height", "width", 3]),
             helper.make_tensor_value_info("rgba_cam_u8", TensorProto.UINT8, [1, "height", "width", 4]),
             helper.make_tensor_value_info("rgba_fgr_u8", TensorProto.UINT8, [1, "height", "width", 4]),
+            helper.make_tensor_value_info("rgba_cam_pm_u8", TensorProto.UINT8, [1, "height", "width", 4]),
+            helper.make_tensor_value_info("rgba_fgr_pm_u8", TensorProto.UINT8, [1, "height", "width", 4]),
         ]
         + keep
     )
@@ -211,12 +227,13 @@ class RVMEngine:
         self._rec = [self._ort.OrtValue.ortvalue_from_numpy(zero, self.device, 0) for _ in _REC_IN]
 
     # ---- inference ----------------------------------------------------------
-    def process(self, frame_bgr: np.ndarray, want_fgr: bool = False, want_rgba: str = ""):
+    def process(self, frame_bgr: np.ndarray, outputs=("pha_u8",)) -> dict:
         """Run one frame.
 
-        Returns (alpha HxW, fgr HxWx3 BGR or None, rgba HxWx4 or None), all uint8.
-        ``want_rgba``: "" for none, "camera" for camera colour + alpha,
-        "foreground" for RVM's predicted foreground colour + alpha.
+        ``outputs`` names the images to copy back to the CPU (see
+        IMAGE_OUTPUTS); everything else stays on the GPU. Returns a dict of
+        name -> uint8 array without the batch axis: ``pha_u8`` is HxW,
+        ``fgr_bgr_u8`` HxWx3 (BGR), ``rgba_*`` HxWx4 (RGBA).
         """
         h, w = frame_bgr.shape[:2]
         if self._shape != (h, w):
@@ -231,23 +248,20 @@ class RVMEngine:
             binding.bind_ortvalue_input(name, val)
         binding.bind_cpu_input("downsample_ratio", np.array([self._ratio], dtype=np.float32))
 
-        # Only the outputs we need are copied back to the CPU; the rest stay on the GPU.
-        binding.bind_output("pha_u8", "cpu")
-        binding.bind_output("fgr_bgr_u8", "cpu" if want_fgr else self.device)
-        binding.bind_output("rgba_cam_u8", "cpu" if want_rgba == "camera" else self.device)
-        binding.bind_output("rgba_fgr_u8", "cpu" if want_rgba == "foreground" else self.device)
+        wanted = set(outputs)
+        for name in IMAGE_OUTPUTS:
+            binding.bind_output(name, "cpu" if name in wanted else self.device)
         for name in _REC_OUT:
             binding.bind_output(name, self.device)
 
         self.session.run_with_iobinding(binding)
         outs = binding.get_outputs()
-        self._rec = outs[4:8]
-        alpha = outs[0].numpy()[0, 0]
-        fgr = outs[1].numpy()[0] if want_fgr else None
-        rgba = None
-        if want_rgba == "camera":
-            rgba = outs[2].numpy()[0]
-        elif want_rgba == "foreground":
-            rgba = outs[3].numpy()[0]
+        n = len(IMAGE_OUTPUTS)
+        self._rec = outs[n:n + 4]
+        result = {}
+        for i, name in enumerate(IMAGE_OUTPUTS):
+            if name in wanted:
+                arr = outs[i].numpy()[0]
+                result[name] = arr[0] if name == "pha_u8" else arr
         self.last_ms = (time.perf_counter() - t0) * 1000.0
-        return alpha, fgr, rgba
+        return result

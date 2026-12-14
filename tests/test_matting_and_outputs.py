@@ -41,18 +41,32 @@ def test_wrapped_model_matches_original(model_path):
     sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     rec = [np.zeros((1, 1, 1, 1), np.float32)] * 4
     src = cv2.dnn.blobFromImage(img, 1 / 255.0, swapRB=True)
+    all_out = ("pha_u8", "fgr_bgr_u8", "rgba_cam_u8", "rgba_fgr_u8", "rgba_cam_pm_u8", "rgba_fgr_pm_u8")
     for _ in range(3):  # recurrent state must evolve identically
         fgr, pha, *rec = sess.run(None, {"src": src, "r1i": rec[0], "r2i": rec[1], "r3i": rec[2],
                                          "r4i": rec[3], "downsample_ratio": np.array([0.25], np.float32)})
-        alpha, fg, rgba = engine.process(img, want_fgr=True, want_rgba="camera")
+        out = engine.process(img, outputs=all_out)
+    alpha, fg = out["pha_u8"], out["fgr_bgr_u8"]
     ref_a = np.clip(pha[0, 0] * 255 + 0.5, 0, 255).astype(np.uint8)
     ref_f = np.clip(fgr[0].transpose(1, 2, 0)[:, :, ::-1] * 255 + 0.5, 0, 255).astype(np.uint8)
     assert alpha.shape == img.shape[:2] and alpha.dtype == np.uint8
     assert np.abs(alpha.astype(int) - ref_a).max() <= 1
     assert np.abs(fg.astype(int) - ref_f).max() <= 1
-    # GPU-assembled RGBA must equal camera colour (in RGB order) + alpha
+
+    # straight RGBA = colour (RGB order) + alpha
+    rgba = out["rgba_cam_u8"]
     assert rgba.shape == img.shape[:2] + (4,)
     assert np.array_equal(rgba[:, :, :3], img[:, :, ::-1]) and np.array_equal(rgba[:, :, 3], alpha)
+    assert np.array_equal(out["rgba_fgr_u8"][:, :, :3], fg[:, :, ::-1])
+
+    # premultiplied RGBA = colour * alpha (within rounding), same alpha
+    a = pha[0, 0][..., None]
+    for key, colour in (("rgba_cam_pm_u8", img[:, :, ::-1] / 255.0),
+                        ("rgba_fgr_pm_u8", fgr[0].transpose(1, 2, 0))):
+        pm = out[key]
+        ref = np.clip(colour * a * 255 + 0.5, 0, 255)
+        assert np.abs(pm[:, :, :3].astype(float) - ref).max() <= 1.0
+        assert np.array_equal(pm[:, :, 3], alpha)
 
 
 def test_engine_handles_resolution_and_ratio_changes(model_path):
@@ -60,12 +74,12 @@ def test_engine_handles_resolution_and_ratio_changes(model_path):
 
     engine = RVMEngine(model_path, ["CPUExecutionProvider"], 0.25)
     engine.process(_scene(640, 360))
-    a, _, _ = engine.process(_scene(320, 240))
-    assert a.shape == (240, 320)
+    out = engine.process(_scene(320, 240))
+    assert out["pha_u8"].shape == (240, 320) and set(out) == {"pha_u8"}
     engine.downsample_ratio = 0.5
-    a, f, rgba = engine.process(_scene(320, 240), want_rgba="foreground")
-    assert f is None and a.shape == (240, 320)
-    assert rgba.shape == (240, 320, 4) and np.array_equal(rgba[:, :, 3], a)
+    out = engine.process(_scene(320, 240), outputs=("pha_u8", "rgba_fgr_pm_u8"))
+    assert out["rgba_fgr_pm_u8"].shape == (240, 320, 4)
+    assert np.array_equal(out["rgba_fgr_pm_u8"][:, :, 3], out["pha_u8"])
 
 
 def test_make_rgba():

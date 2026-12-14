@@ -402,46 +402,49 @@ class Bridge:
         acc[1] += 1
 
     def _process(self, frame: np.ndarray, t_frame: float) -> None:
-        """Main thread: matting only, then hand the frame to the output thread."""
+        """Main thread: matting only, then hand the frame to the output thread.
+
+        Spout and the alpha virtual webcam each get their own RGBA image built
+        on the GPU: Spout's follows the Spout RGB and Premultiply settings,
+        while the virtual webcam always gets straight (non-premultiplied)
+        camera colour."""
         s = self.cfg.spout
-        spout_on = self.spout is not None
-        # The wrapped model can assemble Spout's RGBA image on the GPU unless
-        # premultiplied alpha was asked for (rare; done on the CPU instead).
-        want_rgba = s.rgb_source if (spout_on and not s.premultiply) else ""
-        if not want_rgba and self.vcam is not None and self.cfg.virtualcam.mode == "alpha":
-            want_rgba = "camera"
-        want_fgr = spout_on and s.premultiply and s.rgb_source == "foreground"
+        spout_key = vcam_key = None
+        if self.spout is not None:
+            spout_key = "rgba_{}{}_u8".format("fgr" if s.rgb_source == "foreground" else "cam",
+                                              "_pm" if s.premultiply else "")
+        if self.vcam is not None and self.cfg.virtualcam.mode == "alpha":
+            vcam_key = "rgba_cam_u8"
         t0 = time.perf_counter()
-        alpha = fgr = rgba = None
+        res = {}
         if self.cfg.matting_enabled and self.engine is not None:
+            wanted = {"pha_u8"} | {k for k in (spout_key, vcam_key) if k}
             try:
-                alpha, fgr, rgba = self.engine.process(frame, want_fgr=want_fgr, want_rgba=want_rgba)
+                res = self.engine.process(frame, outputs=wanted)
             except Exception as exc:
                 log.exception("Inference failed")
                 self.send("/rvm/error", f"inference: {exc}")
                 self.engine = None
+        alpha = res.get("pha_u8")
         if alpha is None:
             alpha = np.full(frame.shape[:2], 255, np.uint8)
         self._stage("infer", time.perf_counter() - t0)
-        self.outputs.submit((frame, alpha, fgr, rgba, t_frame))
+        self.outputs.submit((frame, alpha, res.get(spout_key), res.get(vcam_key), t_frame))
 
     def _output(self, job) -> None:
         """Output thread: Spout, virtual webcam, preview."""
-        frame, alpha, fgr, rgba, t_frame = job
+        frame, alpha, spout_rgba, vcam_rgba, t_frame = job
         t1 = time.perf_counter()
         if self.spout is not None:
-            if rgba is None:
-                rgb = fgr if fgr is not None else frame
-                rgba = make_rgba(rgb, alpha, self.cfg.spout.premultiply)
-            self.spout.send(rgba)
+            if spout_rgba is None:  # matting off or failed: opaque camera image
+                spout_rgba = make_rgba(frame, alpha)
+            self.spout.send(spout_rgba)
             t2 = time.perf_counter()
             self._stage("spout", t2 - t1)
             t1 = t2
         if self.vcam is not None:
             try:
-                # Spout's RGBA is reused unless it was premultiplied.
-                reuse = rgba if not self.cfg.spout.premultiply else None
-                self.vcam.send(frame, alpha, self.capture.info.fps, rgba=reuse)
+                self.vcam.send(frame, alpha, self.capture.info.fps, rgba=vcam_rgba)
             except Exception as exc:
                 log.exception("Virtual webcam send failed")
                 self.send("/rvm/error", f"virtual webcam: {exc}")
