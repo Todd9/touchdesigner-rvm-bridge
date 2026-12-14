@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "touchdesigner-rvm-bridge"
+version = "0.1.0"
+description = "Real-time Robust Video Matting from a webcam into TouchDesigner over Spout"
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "onnx",
+    "onnxruntime-gpu[cuda,cudnn]",
+    "python-osc",
+    "cv2-enumerate-cameras",
+    "SpoutGL; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+vcam = ["pyvirtualcam"]
+dev = ["pytest"]
+
+[project.scripts]
+rvm-bridge = "rvm_bridge.__main__:main"
+
+[tool.setuptools]
+packages = ["rvm_bridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

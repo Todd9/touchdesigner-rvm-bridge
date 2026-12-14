@@ -1,0 +1,126 @@
+"""Matting tests download the small MobileNetV3 fp32 model (~15 MB) once into
+RVM_TEST_MODEL_DIR (default: ./.test_models). Set RVM_SKIP_MODEL_TESTS=1 to skip."""
+import os
+import sys
+import types
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from rvm_bridge.config import BridgeConfig
+from rvm_bridge.outputs import VirtualCamOutput, make_bgra
+
+MODEL_DIR = Path(os.environ.get("RVM_TEST_MODEL_DIR", Path(__file__).parent.parent / ".test_models"))
+
+
+@pytest.fixture(scope="module")
+def model_path():
+    if os.environ.get("RVM_SKIP_MODEL_TESTS"):
+        pytest.skip("model tests disabled")
+    from rvm_bridge.models import ensure_model
+
+    return ensure_model("mobilenetv3", "fp32", MODEL_DIR)
+
+
+def _scene(w=640, h=360):
+    img = np.full((h, w, 3), (60, 70, 80), np.uint8)
+    cv2.ellipse(img, (w // 2, h * 2 // 3), (70, 140), 0, 0, 360, (150, 170, 210), -1)
+    cv2.circle(img, (w // 2, h // 4), 45, (140, 160, 200), -1)
+    return img
+
+
+def test_wrapped_model_matches_original(model_path):
+    import onnxruntime as ort
+
+    from rvm_bridge.matting import RVMEngine
+
+    img = _scene()
+    engine = RVMEngine(model_path, ["CPUExecutionProvider"], 0.25)
+    sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    rec = [np.zeros((1, 1, 1, 1), np.float32)] * 4
+    src = cv2.dnn.blobFromImage(img, 1 / 255.0, swapRB=True)
+    for _ in range(3):  # recurrent state must evolve identically
+        fgr, pha, *rec = sess.run(None, {"src": src, "r1i": rec[0], "r2i": rec[1], "r3i": rec[2],
+                                         "r4i": rec[3], "downsample_ratio": np.array([0.25], np.float32)})
+        alpha, fg = engine.process(img, want_fgr=True)
+    ref_a = np.clip(pha[0, 0] * 255 + 0.5, 0, 255).astype(np.uint8)
+    ref_f = np.clip(fgr[0].transpose(1, 2, 0)[:, :, ::-1] * 255 + 0.5, 0, 255).astype(np.uint8)
+    assert alpha.shape == img.shape[:2] and alpha.dtype == np.uint8
+    assert np.abs(alpha.astype(int) - ref_a).max() <= 1
+    assert np.abs(fg.astype(int) - ref_f).max() <= 1
+
+
+def test_engine_handles_resolution_and_ratio_changes(model_path):
+    from rvm_bridge.matting import RVMEngine
+
+    engine = RVMEngine(model_path, ["CPUExecutionProvider"], 0.25)
+    engine.process(_scene(640, 360))
+    a, _ = engine.process(_scene(320, 240))
+    assert a.shape == (240, 320)
+    engine.downsample_ratio = 0.5
+    a, f = engine.process(_scene(320, 240))
+    assert f is None and a.shape == (240, 320)
+
+
+def test_make_bgra():
+    bgr = np.zeros((2, 2, 3), np.uint8)
+    bgr[:] = (10, 20, 200)
+    alpha = np.array([[0, 255], [128, 64]], np.uint8)
+    out = make_bgra(bgr, alpha)
+    assert out.shape == (2, 2, 4)
+    assert tuple(out[0, 1]) == (10, 20, 200, 255)
+    assert out[1, 0, 3] == 128
+    pm = make_bgra(bgr, alpha, premultiply=True)
+    assert tuple(pm[0, 0, :3]) == (0, 0, 0)
+    assert tuple(pm[0, 1, :3]) == (10, 20, 200)
+
+
+def test_virtualcam_matted_composite(monkeypatch):
+    sent = []
+
+    class FakeCam:
+        def __init__(self, width, height, fps, fmt, backend, device):
+            self.device, self.backend = "fake", backend or "fake"
+
+        def send(self, frame):
+            sent.append(frame.copy())
+
+        def close(self):
+            pass
+
+    fake = types.SimpleNamespace(Camera=FakeCam, PixelFormat=types.SimpleNamespace(BGR="BGR"))
+    monkeypatch.setitem(sys.modules, "pyvirtualcam", fake)
+
+    vc = VirtualCamOutput(mode="matted", color=(0, 255, 0))
+    frame = np.full((4, 4, 3), 200, np.uint8)
+    alpha = np.zeros((4, 4), np.uint8)
+    alpha[:, 2:] = 255
+    vc.send(frame, alpha, 60)
+    out = sent[-1]
+    assert tuple(out[0, 0]) == (0, 255, 0)  # background -> colour (BGR)
+    assert tuple(out[0, 3]) == (200, 200, 200)  # person kept
+
+    vc.mode = "raw"
+    vc.send(frame, alpha, 60)
+    assert np.array_equal(sent[-1], frame)
+
+
+def test_config_roundtrip(tmp_path):
+    cfg = BridgeConfig()
+    cfg.camera.ref.name = "YoloCam S3"
+    cfg.camera.ref.vid = 0x31B2
+    cfg.camera.properties = {"exposure": -6.0}
+    cfg.virtualcam.mode = "matted"
+    p = tmp_path / "c.json"
+    cfg.save(p)
+    back = BridgeConfig.load(p)
+    assert back == cfg
+
+
+def test_config_ignores_unknown_and_partial(tmp_path):
+    p = tmp_path / "c.json"
+    p.write_text('{"camera": {"width": 1280, "bogus": 1}, "extra": true}')
+    cfg = BridgeConfig.load(p)
+    assert cfg.camera.width == 1280 and cfg.camera.height == 1080

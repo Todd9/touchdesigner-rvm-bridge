@@ -1,0 +1,17 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (CPU-only runtime for CI)
+        run: pip install numpy opencv-python-headless onnx onnxruntime python-osc cv2-enumerate-cameras pytest
+      - name: Check generated TouchDesigner script is up to date
+        run: |
+          python tools/build_td_setup.py
+          git diff --exit-code td/create_rvm_bridge_comp.py
+      - run: pytest -q
