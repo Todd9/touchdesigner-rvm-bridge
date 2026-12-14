@@ -354,6 +354,7 @@ class Bridge:
 
         last_seq = 0
         next_beat = 0.0
+        next_log = time.perf_counter() + 5.0
         try:
             while self._running.is_set():
                 self._run_main_tasks()
@@ -362,6 +363,9 @@ class Bridge:
                 if now >= next_beat:
                     self._beat()
                     next_beat = now + self.cfg.osc.heartbeat_interval
+                if now >= next_log:
+                    self._log_stats()
+                    next_log = now + 5.0
                 if frame is None or seq == last_seq:
                     continue
                 last_seq = seq
@@ -437,6 +441,13 @@ class Bridge:
         cv2.imshow("rvm_bridge preview (q to quit)", np.hstack([f, cv2.cvtColor(a, cv2.COLOR_GRAY2BGR), comp]))
         if cv2.waitKey(1) & 0xFF == ord("q"):
             self.stop()
+
+    def _log_stats(self) -> None:
+        if self.capture.state != LIVE:
+            return
+        log.info("camera %.1f fps | output %.1f fps | inference %.1f ms | latency %.1f ms",
+                 self.capture.measured_fps, self.out_fps,
+                 self.engine.last_ms if self.engine else 0.0, self.latency_ms)
 
     def _beat(self) -> None:
         self._heartbeat += 1

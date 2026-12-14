@@ -156,6 +156,10 @@ class RVMEngine:
 
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # ONNX Runtime warns that it inserts a Memcpy node for CUDA. That node
+        # copies the 4-byte downsample_ratio input to the GPU and is harmless,
+        # so only show ORT warnings when debugging.
+        so.log_severity_level = 2 if log.isEnabledFor(logging.DEBUG) else 3
         try:
             self.session = ort.InferenceSession(str(wrapped), sess_options=so, providers=provider_args)
         except Exception as exc:  # e.g. TensorRT libraries missing
