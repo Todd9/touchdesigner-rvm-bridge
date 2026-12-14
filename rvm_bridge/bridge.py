@@ -3,9 +3,11 @@
 Threads:
   capture  - owns the camera (see capture.py)
   osc      - receives commands from TouchDesigner
-  main     - inference and outputs. Spout's OpenGL context belongs to this
-             thread, so anything touching the engine or outputs is queued
-             here with ``_on_main``.
+  main     - RVM inference (engine changes are queued here with ``_on_main``)
+  outputs  - Spout, virtual webcam and preview. Runs in parallel with
+             inference, so frame time is the slower of the two rather than
+             their sum. Spout's OpenGL context belongs to this thread, so
+             output changes are queued here with ``_on_output``.
 """
 from __future__ import annotations
 
@@ -57,9 +59,9 @@ class Bridge:
 
         self.out_fps = 0.0
         self.latency_ms = 0.0
-        # Rolling per-stage times (ms) for the periodic log line.
-        self._stage_sum = {"infer": 0.0, "spout": 0.0, "vcam": 0.0, "preview": 0.0}
-        self._stage_n = 0
+        # Per-stage time totals and counts for the periodic log line.
+        self._stages = {k: [0.0, 0] for k in ("infer", "spout", "vcam", "preview")}
+        self.outputs = OutputWorker(self)
         self._last_out = 0.0
         self._heartbeat = 0
 
@@ -134,6 +136,9 @@ class Bridge:
     def _on_main(self, fn: Callable[[], None]) -> None:
         self._main_tasks.put(fn)
 
+    def _on_output(self, fn: Callable[[], None]) -> None:
+        self.outputs.post(fn)
+
     # ---- handlers -------------------------------------------------------
     def _h_ping(self, *args) -> None:
         self.send("/rvm/hello", __version__)
@@ -197,15 +202,15 @@ class Bridge:
 
     def _h_spout_enable(self, value, *args) -> None:
         self.cfg.spout.enabled = _truthy(value)
-        self._on_main(self._sync_spout)
+        self._on_output(self._sync_spout)
 
     def _h_spout_name(self, name, *args) -> None:
         self.cfg.spout.sender_name = str(name)
-        self._on_main(self._sync_spout)
+        self._on_output(self._sync_spout)
 
     def _h_spout_invert(self, value, *args) -> None:
         self.cfg.spout.invert = _truthy(value)
-        self._on_main(self._sync_spout)
+        self._on_output(self._sync_spout)
 
     def _h_spout_source(self, value, *args) -> None:
         value = str(value).lower()
@@ -218,21 +223,21 @@ class Bridge:
 
     def _h_vcam_enable(self, value, *args) -> None:
         self.cfg.virtualcam.enabled = _truthy(value)
-        self._on_main(self._sync_vcam)
+        self._on_output(self._sync_vcam)
 
     def _h_vcam_mode(self, value, *args) -> None:
         value = str(value).lower()
         if value not in ("raw", "matted"):
             raise ValueError("vcam mode must be raw or matted")
         self.cfg.virtualcam.mode = value
-        self._on_main(self._sync_vcam)
+        self._on_output(self._sync_vcam)
 
     def _h_vcam_color(self, r, g, b, *args) -> None:
         rgb = [float(r), float(g), float(b)]
         if max(rgb) <= 1.0:  # TouchDesigner colours are 0..1
             rgb = [c * 255.0 for c in rgb]
         self.cfg.virtualcam.color = [int(round(c)) for c in rgb]
-        self._on_main(self._sync_vcam)
+        self._on_output(self._sync_vcam)
 
     # ---- state reports ----------------------------------------------------
     def send_devices(self) -> None:
@@ -350,8 +355,9 @@ class Bridge:
         self._start_osc()
         self.send("/rvm/hello", __version__)
         self._load_engine()
-        self._sync_spout()
-        self._sync_vcam()
+        self.outputs.start()
+        self._on_output(self._sync_spout)
+        self._on_output(self._sync_vcam)
         self.capture.start()
         self.send_full_state()
 
@@ -390,29 +396,45 @@ class Bridge:
                 log.exception("main-thread task failed")
                 self.send("/rvm/error", str(exc))
 
+    def _stage(self, key: str, seconds: float) -> None:
+        acc = self._stages[key]
+        acc[0] += seconds
+        acc[1] += 1
+
     def _process(self, frame: np.ndarray, t_frame: float) -> None:
-        want_fgr = self.spout is not None and self.cfg.spout.rgb_source == "foreground"
-        st = self._stage_sum
+        """Main thread: matting only, then hand the frame to the output thread."""
+        s = self.cfg.spout
+        spout_on = self.spout is not None
+        # The wrapped model can assemble Spout's BGRA image on the GPU unless
+        # premultiplied alpha was asked for (rare; done on the CPU instead).
+        want_bgra = s.rgb_source if (spout_on and not s.premultiply) else ""
+        want_fgr = spout_on and s.premultiply and s.rgb_source == "foreground"
         t0 = time.perf_counter()
-        alpha = None
-        fgr = None
+        alpha = fgr = bgra = None
         if self.cfg.matting_enabled and self.engine is not None:
             try:
-                alpha, fgr = self.engine.process(frame, want_fgr=want_fgr)
+                alpha, fgr, bgra = self.engine.process(frame, want_fgr=want_fgr, want_bgra=want_bgra)
             except Exception as exc:
                 log.exception("Inference failed")
                 self.send("/rvm/error", f"inference: {exc}")
                 self.engine = None
         if alpha is None:
             alpha = np.full(frame.shape[:2], 255, np.uint8)
-        t1 = time.perf_counter()
-        st["infer"] += t1 - t0
+        self._stage("infer", time.perf_counter() - t0)
+        self.outputs.submit((frame, alpha, fgr, bgra, t_frame))
 
+    def _output(self, job) -> None:
+        """Output thread: Spout, virtual webcam, preview."""
+        frame, alpha, fgr, bgra, t_frame = job
+        t1 = time.perf_counter()
         if self.spout is not None:
-            rgb = fgr if fgr is not None else frame
-            self.spout.send(make_bgra(rgb, alpha, self.cfg.spout.premultiply))
-        t2 = time.perf_counter()
-        st["spout"] += t2 - t1
+            if bgra is None:
+                rgb = fgr if fgr is not None else frame
+                bgra = make_bgra(rgb, alpha, self.cfg.spout.premultiply)
+            self.spout.send(bgra)
+            t2 = time.perf_counter()
+            self._stage("spout", t2 - t1)
+            t1 = t2
         if self.vcam is not None:
             try:
                 self.vcam.send(frame, alpha, self.capture.info.fps)
@@ -422,15 +444,14 @@ class Bridge:
                 self.cfg.virtualcam.enabled = False
                 self.vcam.close()
                 self.vcam = None
-
-        t3 = time.perf_counter()
-        st["vcam"] += t3 - t2
+            t2 = time.perf_counter()
+            self._stage("vcam", t2 - t1)
+            t1 = t2
         if self.preview:
             self._show_preview(frame, alpha)
+            self._stage("preview", time.perf_counter() - t1)
 
         done = time.perf_counter()
-        st["preview"] += done - t3
-        self._stage_n += 1
         self.latency_ms = (done - t_frame) * 1000.0
         if self._last_out:
             dt = done - self._last_out
@@ -456,19 +477,15 @@ class Bridge:
             self.stop()
 
     def _log_stats(self) -> None:
+        stages, self._stages = self._stages, {k: [0.0, 0] for k in self._stages}
         if self.capture.state != LIVE:
             return
-        n = max(self._stage_n, 1)
-        avg = {k: v * 1000.0 / n for k, v in self._stage_sum.items()}
-        parts = [f"matting {avg['infer']:.1f}", f"spout {avg['spout']:.1f}"]
-        if self.vcam is not None:
-            parts.append(f"vcam {avg['vcam']:.1f}")
-        if self.preview:
-            parts.append(f"preview {avg['preview']:.1f}")
-        log.info("camera %.1f fps | output %.1f fps | latency %.1f ms | per frame (avg ms): %s",
-                 self.capture.measured_fps, self.out_fps, self.latency_ms, ", ".join(parts))
-        self._stage_sum = {k: 0.0 for k in self._stage_sum}
-        self._stage_n = 0
+        parts = [f"{'matting' if k == 'infer' else k} {tot * 1000.0 / n:.1f}"
+                 for k, (tot, n) in stages.items() if n]
+        dropped, self.outputs.dropped = self.outputs.dropped, 0
+        log.info("camera %.1f fps | output %.1f fps | latency %.1f ms | avg ms: %s%s",
+                 self.capture.measured_fps, self.out_fps, self.latency_ms, ", ".join(parts),
+                 f" | output busy, skipped {dropped}" if dropped else "")
 
     def _beat(self) -> None:
         self._heartbeat += 1
@@ -484,10 +501,83 @@ class Bridge:
         log.info("Shutting down")
         self.capture.stop()
         self.capture.join(timeout=3)
-        if self.spout:
-            self.spout.close()
-        if self.vcam:
-            self.vcam.close()
+        self.outputs.stop()
+        self.outputs.join(timeout=3)
         self.send("/rvm/status", "stopped", "bridge exited")
         if self._osc_server:
             self._osc_server.shutdown()
+
+
+class OutputWorker(threading.Thread):
+    """Runs the outputs on their own thread. Holds at most one pending frame:
+    if outputs fall behind, the older frame is replaced by the newest one,
+    so latency can't build up."""
+
+    def __init__(self, bridge: "Bridge"):
+        super().__init__(name="outputs", daemon=True)
+        self.bridge = bridge
+        self._tasks: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._cond = threading.Condition()
+        self._job = None
+        self._stop_flag = False
+        self.dropped = 0
+
+    def submit(self, job) -> None:
+        with self._cond:
+            if self._job is not None:
+                self.dropped += 1
+            self._job = job
+            self._cond.notify()
+
+    def post(self, fn: Callable[[], None]) -> None:
+        self._tasks.put(fn)
+        with self._cond:
+            self._cond.notify()
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop_flag = True
+            self._cond.notify()
+
+    def _run_tasks(self) -> None:
+        while True:
+            try:
+                fn = self._tasks.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fn()
+            except Exception as exc:
+                log.exception("output task failed")
+                self.bridge.send("/rvm/error", str(exc))
+
+    def run(self) -> None:
+        b = self.bridge
+        while True:
+            self._run_tasks()
+            with self._cond:
+                if self._job is None and not self._stop_flag:
+                    self._cond.wait(0.1)
+                if self._stop_flag:
+                    break
+                job, self._job = self._job, None
+            if job is None:
+                continue
+            try:
+                b._output(job)
+            except Exception as exc:
+                log.exception("output failed")
+                b.send("/rvm/error", f"output: {exc}")
+        # Spout/vcam/preview resources were created on this thread; release here.
+        if b.spout:
+            b.spout.close()
+            b.spout = None
+        if b.vcam:
+            b.vcam.close()
+            b.vcam = None
+        if b.preview:
+            try:
+                import cv2
+                cv2.destroyAllWindows()
+            except Exception:
+                pass

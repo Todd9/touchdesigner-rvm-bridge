@@ -44,12 +44,15 @@ def test_wrapped_model_matches_original(model_path):
     for _ in range(3):  # recurrent state must evolve identically
         fgr, pha, *rec = sess.run(None, {"src": src, "r1i": rec[0], "r2i": rec[1], "r3i": rec[2],
                                          "r4i": rec[3], "downsample_ratio": np.array([0.25], np.float32)})
-        alpha, fg = engine.process(img, want_fgr=True)
+        alpha, fg, bgra = engine.process(img, want_fgr=True, want_bgra="camera")
     ref_a = np.clip(pha[0, 0] * 255 + 0.5, 0, 255).astype(np.uint8)
     ref_f = np.clip(fgr[0].transpose(1, 2, 0)[:, :, ::-1] * 255 + 0.5, 0, 255).astype(np.uint8)
     assert alpha.shape == img.shape[:2] and alpha.dtype == np.uint8
     assert np.abs(alpha.astype(int) - ref_a).max() <= 1
     assert np.abs(fg.astype(int) - ref_f).max() <= 1
+    # GPU-assembled BGRA must equal camera colour + alpha
+    assert bgra.shape == img.shape[:2] + (4,)
+    assert np.array_equal(bgra[:, :, :3], img) and np.array_equal(bgra[:, :, 3], alpha)
 
 
 def test_engine_handles_resolution_and_ratio_changes(model_path):
@@ -57,11 +60,12 @@ def test_engine_handles_resolution_and_ratio_changes(model_path):
 
     engine = RVMEngine(model_path, ["CPUExecutionProvider"], 0.25)
     engine.process(_scene(640, 360))
-    a, _ = engine.process(_scene(320, 240))
+    a, _, _ = engine.process(_scene(320, 240))
     assert a.shape == (240, 320)
     engine.downsample_ratio = 0.5
-    a, f = engine.process(_scene(320, 240))
+    a, f, bgra = engine.process(_scene(320, 240), want_bgra="foreground")
     assert f is None and a.shape == (240, 320)
+    assert bgra.shape == (240, 320, 4) and np.array_equal(bgra[:, :, 3], a)
 
 
 def test_make_bgra():
